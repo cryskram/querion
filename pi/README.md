@@ -77,12 +77,19 @@ config file is read directly and takes effect immediately after
 | `/sync all` | sync every session under `~/.pi/agent/sessions` (or `$PI_SESSION_DIR`) |
 | `/sync all <text>` | only sessions whose path contains `<text>` |
 | `/sync status` | print resolved config and server health |
+| `/sync auto [on\|off]` | toggle sync-on-completion (default: on) |
+
+Every agent completion fires a quiet background sync (status-key flash only).
+Uploads run fire-and-forget so a slow first sync never blocks your next prompt;
+overlapping completions collapse into one trailing run per session.
 
 Syncs are **incremental**. Before uploading, the extension asks the server for
 the last entry it holds and sends only what follows — and it caches the last
 uploaded content hash in `~/.cache/querion/`, so an unchanged session skips the
 network entirely. Re-running `/sync all` on an unchanged archive uploads zero
-entries.
+entries. Chunks upload up to 3 at a time (final `done` chunk last); `/sync all`
+prefetches all cursors in one batched `?ids=` call and skips untouched files via
+mtime+size before parsing them.
 
 Secrets are sanitised and redacted before upload; the server reports how many
 values it redacted.

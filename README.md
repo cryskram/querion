@@ -189,7 +189,14 @@ Inside pi:
 /sync all             sync every session in ~/.pi/agent/sessions
 /sync all <text>      sync sessions whose path contains <text>
 /sync status          show resolved config + server health
+/sync auto [on|off]  toggle sync-on-completion (default: on)
 ```
+
+Every agent completion also triggers a quiet incremental sync in the
+background — a status-key flash, never a popup, never blocking your next
+prompt. Overlapping completions queue a single trailing run; an interrupted
+upload resumes incrementally. Turn it off with `/sync auto off`,
+`QUERION_AUTOSYNC=0`, or `"autoSync": false` in the config file.
 
 Or bulk-sync from a terminal (cron-friendly):
 
