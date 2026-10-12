@@ -138,9 +138,93 @@ export async function getSessionDetail(id: string): Promise<SessionDetail | null
   return { session: toSummary(session), entries, branch, branches };
 }
 
+export interface SessionDetailPage {
+  session: SessionSummary;
+  /** Full entry bodies, but only for the visible page. */
+  pageEntries: SessionEntryRow[];
+  /** Length of the active branch (in the requested order). */
+  orderedLength: number;
+  /** Total stored entries (on + off branch). */
+  totalEntries: number;
+  /** Off-branch entry count. */
+  branches: number;
+  order: "asc" | "desc";
+  page: number;
+  totalPages: number;
+}
+
+/**
+ * Reader fast path: branch math runs over lightweight id/parent rows, and
+ * full JSONB bodies are fetched only for the visible page. A 6k-entry session
+ * no longer ships megabytes per page view.
+ */
+export async function getSessionDetailPage(
+  id: string,
+  opts: { order: "asc" | "desc"; page: number; pageSize: number },
+): Promise<SessionDetailPage | null> {
+  const session = await prisma.session.findUnique({ where: { id } });
+  if (!session) return null;
+
+  const chain = await prisma.entry.findMany({
+    where: { sessionId: id },
+    select: { entryId: true, parentId: true, seq: true },
+    orderBy: { seq: "asc" },
+  });
+
+  const branch = computeActiveBranch(chain, session.leafId);
+  const onBranch = new Set(branch.map((entry) => entry.entryId));
+  const ordered = opts.order === "desc" ? [...branch].reverse() : branch;
+
+  const totalPages = Math.max(Math.ceil(ordered.length / opts.pageSize), 1);
+  const page = Math.min(Math.max(opts.page, 1), totalPages);
+  const start = (page - 1) * opts.pageSize;
+  const slice = ordered.slice(start, start + opts.pageSize);
+
+  const rows =
+    slice.length === 0
+      ? []
+      : await prisma.entry.findMany({
+          where: { sessionId: id, entryId: { in: slice.map((e) => e.entryId) } },
+        });
+  const byId = new Map(rows.map((row) => [row.entryId, row]));
+  const pageEntries: SessionEntryRow[] = slice.flatMap((link) => {
+    const row = byId.get(link.entryId);
+    return row
+      ? [
+          {
+            entryId: row.entryId,
+            parentId: row.parentId,
+            seq: row.seq,
+            type: row.type,
+            role: row.role,
+            timestamp: row.timestamp.toISOString(),
+            data: row.data as unknown as RawEntry,
+          },
+        ]
+      : [];
+  });
+
+  return {
+    session: toSummary(session),
+    pageEntries,
+    orderedLength: ordered.length,
+    totalEntries: chain.length,
+    branches: chain.length - onBranch.size,
+    order: opts.order,
+    page,
+    totalPages,
+  };
+}
+
 export async function deleteSession(id: string): Promise<boolean> {
   const result = await prisma.session.deleteMany({ where: { id } });
   return result.count > 0;
+}
+
+/** Minimal shape needed for branch math (no entry bodies). */
+export interface ChainLink {
+  entryId: string;
+  parentId: string | null;
 }
 
 /**
@@ -148,18 +232,18 @@ export async function deleteSession(id: string): Promise<boolean> {
  * root → leaf. Falls back to file order when the leaf is missing or the chain
  * is broken (e.g. partial sync).
  */
-export function computeActiveBranch(
-  entries: SessionEntryRow[],
+export function computeActiveBranch<T extends ChainLink>(
+  entries: T[],
   leafId: string | null,
-): SessionEntryRow[] {
+): T[] {
   if (entries.length === 0) return [];
 
   const byId = new Map(entries.map((entry) => [entry.entryId, entry]));
   const start = (leafId && byId.get(leafId)) || entries[entries.length - 1];
 
-  const path: SessionEntryRow[] = [];
+  const path: T[] = [];
   const seen = new Set<string>();
-  let current: SessionEntryRow | undefined = start;
+  let current: T | undefined = start;
 
   while (current && !seen.has(current.entryId)) {
     seen.add(current.entryId);

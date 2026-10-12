@@ -10,7 +10,7 @@ import {
   formatDuration,
   formatNumber,
 } from "@/lib/format";
-import { getSessionDetail } from "@/lib/sessions";
+import { getSessionDetailPage } from "@/lib/sessions";
 
 export const dynamic = "force-dynamic";
 
@@ -70,23 +70,23 @@ function OrderToggle({
 
 export default async function SessionDetailPage({ params, searchParams }: PageProps) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
-  const detail = await getSessionDetail(id);
+  const order: "asc" | "desc" = query.order === "desc" ? "desc" : "asc";
+  const detail = await getSessionDetailPage(id, {
+    order,
+    page: Number(query.page) || 1,
+    pageSize: PAGE_SIZE,
+  });
 
   if (!detail) notFound();
 
-  const { session, branch, entries, branches } = detail;
+  const { session, pageEntries, orderedLength, totalEntries, branches, page, totalPages } =
+    detail;
   const title = session.name || session.title || "Untitled session";
 
-  const order: "asc" | "desc" = query.order === "desc" ? "desc" : "asc";
-  const ordered = order === "desc" ? [...branch].reverse() : branch;
-
-  const totalPages = Math.max(Math.ceil(ordered.length / PAGE_SIZE), 1);
-  const page = Math.min(Math.max(Number(query.page) || 1, 1), totalPages);
+  const capped = capEntriesForDisplay(pageEntries);
   const start = (page - 1) * PAGE_SIZE;
-  const pageBranch = ordered.slice(start, start + PAGE_SIZE);
-  const capped = capEntriesForDisplay(pageBranch);
-  const rangeStart = ordered.length === 0 ? 0 : start + 1;
-  const rangeEnd = Math.min(start + PAGE_SIZE, ordered.length);
+  const rangeStart = orderedLength === 0 ? 0 : start + 1;
+  const rangeEnd = Math.min(start + PAGE_SIZE, orderedLength);
 
   const pageLink = (target: number) =>
     `/sessions/${session.id}?order=${order}&page=${target}`;
@@ -163,7 +163,7 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
           <Meta label="Messages" value={formatNumber(session.messageCount)} />
           <Meta label="Tokens" value={formatNumber(session.totalTokens)} />
           <Meta label="Cost" value={formatCost(session.totalCost)} />
-          <Meta label="Entries" value={formatNumber(entries.length)} />
+          <Meta label="Entries" value={formatNumber(totalEntries)} />
         </div>
 
         <div className="mt-5 border-t border-surface0/70 pt-4">
@@ -174,7 +174,7 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
 
       <div className="mb-3 mt-6 flex flex-wrap items-center justify-between gap-2 text-[11px] text-overlay0">
         <span className="tabular-nums">
-          Entries {rangeStart}–{rangeEnd} of {ordered.length} ·{" "}
+          Entries {rangeStart}–{rangeEnd} of {orderedLength} ·{" "}
           <span className="text-muted">{order === "asc" ? "oldest first" : "newest first"}</span>
           {capped.truncatedCount > 0
             ? ` · ${capped.truncatedCount} long output${capped.truncatedCount === 1 ? "" : "s"} truncated`
