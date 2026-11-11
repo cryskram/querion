@@ -148,10 +148,36 @@ export interface SessionDetailPage {
   totalEntries: number;
   /** Off-branch entry count. */
   branches: number;
+  /** The leaf the visible branch was computed from. */
+  activeLeafId: string | null;
+  /** Every root→leaf path, active first. Empty when the chain is linear. */
+  branchList: BranchSummary[];
   order: "asc" | "desc";
   page: number;
   totalPages: number;
 }
+
+export interface BranchSummary {
+  leafId: string;
+  shortId: string;
+  /** Entries on this root→leaf path. */
+  length: number;
+  /** Last entry shared with the active branch (null when nothing shared). */
+  forkEntryId: string | null;
+  forkSeq: number | null;
+  /** Entries shared with the active branch. */
+  shared: number;
+  /** Entries unique to this branch. */
+  diverged: number;
+  lastActivity: string;
+  userMessages: number;
+  /** First user message after the fork, truncated. Null when there is none. */
+  preview: string | null;
+  isActive: boolean;
+}
+
+/** Cap the branch list so a pathological session can't blow up the page. */
+const MAX_BRANCHES = 40;
 
 /**
  * Reader fast path: branch math runs over lightweight id/parent rows, and
@@ -160,7 +186,13 @@ export interface SessionDetailPage {
  */
 export async function getSessionDetailPage(
   id: string,
-  opts: { order: "asc" | "desc"; page: number; pageSize: number },
+  opts: {
+    order: "asc" | "desc";
+    page: number;
+    pageSize: number;
+    /** View a different branch by its leaf entry. Falls back when unknown. */
+    leafId?: string | null;
+  },
 ): Promise<SessionDetailPage | null> {
   const session = await prisma.session.findUnique({ where: { id } });
   if (!session) return null;
@@ -171,7 +203,10 @@ export async function getSessionDetailPage(
     orderBy: { seq: "asc" },
   });
 
-  const branch = computeActiveBranch(chain, session.leafId);
+  const knownIds = new Set(chain.map((entry) => entry.entryId));
+  const activeLeafId =
+    opts.leafId && knownIds.has(opts.leafId) ? opts.leafId : session.leafId;
+  const branch = computeActiveBranch(chain, activeLeafId);
   const onBranch = new Set(branch.map((entry) => entry.entryId));
   const ordered = opts.order === "desc" ? [...branch].reverse() : branch;
 
@@ -204,16 +239,171 @@ export async function getSessionDetailPage(
       : [];
   });
 
+  const branchList =
+    chain.length === onBranch.size
+      ? []
+      : await getSessionBranches(id, session.leafId, activeLeafId);
+
   return {
     session: toSummary(session),
     pageEntries,
     orderedLength: ordered.length,
     totalEntries: chain.length,
     branches: chain.length - onBranch.size,
+    activeLeafId,
+    branchList,
     order: opts.order,
     page,
     totalPages,
   };
+}
+
+/**
+ * Enumerate every root→leaf path in a session so the reader can show the
+ * conversation tree. Bodies are fetched only for one preview entry per branch,
+ * so this stays cheap even on large sessions.
+ *
+ * @param storedLeafId the session's recorded leaf (the default view)
+ * @param activeLeafId the leaf currently being viewed
+ */
+export async function getSessionBranches(
+  id: string,
+  storedLeafId: string | null,
+  activeLeafId: string | null,
+): Promise<BranchSummary[]> {
+  const chain = await prisma.entry.findMany({
+    where: { sessionId: id },
+    select: { entryId: true, parentId: true, seq: true, timestamp: true, type: true, role: true },
+    orderBy: { seq: "asc" },
+  });
+  if (chain.length === 0) return [];
+
+  const byId = new Map(chain.map((entry) => [entry.entryId, entry]));
+  const hasChild = new Set<string>();
+  for (const entry of chain) {
+    if (entry.parentId && byId.has(entry.parentId)) hasChild.add(entry.parentId);
+  }
+  const leaves = chain.filter((entry) => !hasChild.has(entry.entryId));
+  if (leaves.length <= 1) return [];
+
+  const walkToRoot = (leafId: string): typeof chain => {
+    const path: typeof chain = [];
+    const seen = new Set<string>();
+    let current = byId.get(leafId);
+    while (current && !seen.has(current.entryId)) {
+      seen.add(current.entryId);
+      path.push(current);
+      current = current.parentId ? byId.get(current.parentId) : undefined;
+    }
+    return path.reverse();
+  };
+
+  const activePath = walkToRoot(
+    activeLeafId && byId.has(activeLeafId)
+      ? activeLeafId
+      : (storedLeafId && byId.has(storedLeafId) ? storedLeafId : leaves[0].entryId),
+  );
+  const activeIds = activePath.map((entry) => entry.entryId);
+
+  // One body fetch for all previews: the first user message past each fork.
+  const previewFor = new Map<string, string>();
+  const candidates: string[] = [];
+  const paths = new Map<string, typeof chain>();
+  for (const leaf of leaves) {
+    const path = walkToRoot(leaf.entryId);
+    paths.set(leaf.entryId, path);
+    let shared = 0;
+    while (
+      shared < path.length &&
+      shared < activeIds.length &&
+      path[shared].entryId === activeIds[shared]
+    ) {
+      shared += 1;
+    }
+    const firstNewUser = path
+      .slice(shared)
+      .find((entry) => entry.type === "message" && entry.role === "user");
+    if (firstNewUser) candidates.push(firstNewUser.entryId);
+  }
+  if (candidates.length > 0) {
+    const rows = await prisma.entry.findMany({
+      where: { sessionId: id, entryId: { in: candidates } },
+      select: { entryId: true, data: true },
+    });
+    for (const row of rows) {
+      // SAFETY: `data` is the verbatim pi entry JSONB written by the sync ingest
+      // path (shape-checked at POST time); extractUserText returns null on
+      // anything unexpected, so a malformed row only loses a preview string.
+      const text = extractUserText(row.data as unknown as RawEntry);
+      if (text) previewFor.set(row.entryId, text);
+    }
+  }
+
+  const summaries: BranchSummary[] = leaves.map((leaf) => {
+    const path = paths.get(leaf.entryId) ?? [];
+    let shared = 0;
+    while (
+      shared < path.length &&
+      shared < activeIds.length &&
+      path[shared].entryId === activeIds[shared]
+    ) {
+      shared += 1;
+    }
+    const fork = shared > 0 ? path[shared - 1] : null;
+    const diverged = path.slice(shared);
+    const firstNewUser = diverged.find(
+      (entry) => entry.type === "message" && entry.role === "user",
+    );
+    let lastActivity = path.length > 0 ? path[path.length - 1].timestamp : new Date(0);
+    for (const entry of path) {
+      if (entry.timestamp > lastActivity) lastActivity = entry.timestamp;
+    }
+    return {
+      leafId: leaf.entryId,
+      shortId: leaf.entryId.slice(0, 8),
+      length: path.length,
+      forkEntryId: fork?.entryId ?? null,
+      forkSeq: fork?.seq ?? null,
+      shared,
+      diverged: path.length - shared,
+      lastActivity:
+        lastActivity instanceof Date ? lastActivity.toISOString() : String(lastActivity),
+      userMessages: diverged.filter(
+        (entry) => entry.type === "message" && entry.role === "user",
+      ).length,
+      preview: (firstNewUser && previewFor.get(firstNewUser.entryId)) || null,
+      isActive: leaf.entryId === activePath[activePath.length - 1]?.entryId,
+    };
+  });
+
+  summaries.sort((a, b) => {
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    return b.length - a.length;
+  });
+  return summaries.slice(0, MAX_BRANCHES);
+}
+
+/** First user-text block of an entry, truncated — for branch previews. */
+function extractUserText(data: RawEntry): string | null {
+  const message = data.message;
+  if (!message || !("content" in message)) return null;
+  const content = message.content;
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+  if (!Array.isArray(blocks)) return null;
+  const text = blocks
+    .filter(
+      (block): block is { type: "text"; text: string } =>
+        typeof block === "object" &&
+        block !== null &&
+        (block as { type?: string }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string",
+    )
+    .map((block) => block.text)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return null;
+  return text.length > 140 ? `${text.slice(0, 139)}…` : text;
 }
 
 export async function deleteSession(id: string): Promise<boolean> {

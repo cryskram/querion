@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { BranchTree } from "@/components/BranchTree";
 import { DeleteSessionButton } from "@/components/DeleteSessionButton";
 import { LinkSpinner } from "@/components/LinkSpinner";
 import { Transcript } from "@/components/Transcript";
@@ -18,7 +19,7 @@ const PAGE_SIZE = 40;
 
 interface PageProps {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ page?: string; order?: string }>;
+  searchParams: Promise<{ page?: string; order?: string; leaf?: string }>;
 }
 
 function Meta({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
@@ -38,14 +39,17 @@ function Meta({ label, value, mono }: { label: string; value: string; mono?: boo
 function OrderToggle({
   sessionId,
   order,
+  leaf,
 }: {
   sessionId: string;
   order: "asc" | "desc";
+  leaf: string | null;
 }) {
   const items: { value: "asc" | "desc"; label: string }[] = [
     { value: "asc", label: "Oldest" },
     { value: "desc", label: "Newest" },
   ];
+  const leafQuery = leaf ? `&leaf=${leaf}` : "";
   return (
     <div className="inline-flex items-center rounded-xl border border-surface1 bg-crust/70 p-0.5">
       {items.map((item) => {
@@ -53,7 +57,7 @@ function OrderToggle({
         return (
           <Link
             key={item.value}
-            href={`/sessions/${sessionId}?order=${item.value}&page=1`}
+            href={`/sessions/${sessionId}?order=${item.value}&page=1${leafQuery}`}
             scroll={false}
             className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
               active ? "bg-surface0 text-fg shadow-sm" : "text-muted hover:text-fg"
@@ -75,12 +79,22 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
     order,
     page: Number(query.page) || 1,
     pageSize: PAGE_SIZE,
+    leafId: query.leaf || null,
   });
 
   if (!detail) notFound();
 
-  const { session, pageEntries, orderedLength, totalEntries, branches, page, totalPages } =
-    detail;
+  const {
+    session,
+    pageEntries,
+    orderedLength,
+    totalEntries,
+    branches,
+    activeLeafId,
+    branchList,
+    page,
+    totalPages,
+  } = detail;
   const title = session.name || session.title || "Untitled session";
 
   const capped = capEntriesForDisplay(pageEntries);
@@ -88,8 +102,9 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
   const rangeStart = orderedLength === 0 ? 0 : start + 1;
   const rangeEnd = Math.min(start + PAGE_SIZE, orderedLength);
 
+  const leafQuery = activeLeafId ? `&leaf=${activeLeafId}` : "";
   const pageLink = (target: number) =>
-    `/sessions/${session.id}?order=${order}&page=${target}`;
+    `/sessions/${session.id}?order=${order}&page=${target}${leafQuery}`;
 
   return (
     <div className="animate-fade-in">
@@ -100,7 +115,7 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
           </Link>
 
           <div className="flex flex-wrap items-center gap-2">
-            <OrderToggle sessionId={session.id} order={order} />
+            <OrderToggle sessionId={session.id} order={order} leaf={activeLeafId} />
             {totalPages > 1 ? (
               <div className="inline-flex items-center gap-1">
                 <Link
@@ -145,7 +160,14 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
           {session.model ? (
             <span className="chip font-mono text-[10px] text-muted">{session.model}</span>
           ) : null}
-          {branches > 0 ? (
+          {branchList.length > 1 ? (
+            <a
+              href="#branches"
+              className="chip border-yellow/40 bg-yellow/5 text-yellow transition-colors hover:border-yellow/70"
+            >
+              {branchList.length} branches
+            </a>
+          ) : branches > 0 ? (
             <span className="chip border-yellow/40 bg-yellow/5 text-yellow">
               {branches} branch {branches === 1 ? "entry" : "entries"}
             </span>
@@ -171,6 +193,16 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
           <div className="mt-1 break-all font-mono text-[11px] text-muted">{session.cwd}</div>
         </div>
       </header>
+
+      {branchList.length > 1 ? (
+        <div className="mb-5 mt-6">
+          <BranchTree
+            sessionId={session.id}
+            branches={branchList}
+            order={order}
+          />
+        </div>
+      ) : null}
 
       <div className="mb-3 mt-6 flex flex-wrap items-center justify-between gap-2 text-[11px] text-overlay0">
         <span className="tabular-nums">
@@ -204,7 +236,11 @@ export default async function SessionDetailPage({ params, searchParams }: PagePr
         </nav>
       ) : null}
 
-      {branches > 0 ? (
+      {branchList.length > 1 ? (
+        <p className="pt-6 text-center text-[11px] text-overlay0">
+          Showing one branch of the tree — pick another above to compare paths.
+        </p>
+      ) : branches > 0 ? (
         <p className="pt-6 text-center text-[11px] text-overlay0">
           Showing the active branch. {branches} off-branch{" "}
           {branches === 1 ? "entry" : "entries"} stored but not shown.
