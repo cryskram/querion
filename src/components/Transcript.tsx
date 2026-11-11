@@ -143,8 +143,14 @@ export function Transcript({ entries }: { entries: SessionEntryRow[] }) {
 
   return (
     <div className="space-y-3.5">
-      {entries.map((entry) => (
-        <EntryView key={entry.entryId} entry={entry} toolCalls={toolCalls} />
+      {entries.map((entry, index) => (
+        <div
+          key={entry.entryId}
+          className="animate-fade-in"
+          style={{ animationDelay: `${Math.min(index * 30, 360)}ms` }}
+        >
+          <EntryView entry={entry} toolCalls={toolCalls} />
+        </div>
       ))}
     </div>
   );

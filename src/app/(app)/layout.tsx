@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { LogoutButton } from "@/components/LogoutButton";
+import { RouteProgress } from "@/components/RouteProgress";
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-dvh flex-col">
+      <RouteProgress />
       <header className="sticky top-0 z-40 border-b border-surface0/80 bg-base/80 backdrop-blur-xl">
         <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <Link href="/sessions" className="group flex items-center gap-2.5">
