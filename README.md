@@ -9,6 +9,9 @@ tool calls, diffs, images, token cost — from any browser, including your phone
 - **Self-contained.** Next.js + Prisma 7 + Tailwind v4, Postgres (Supabase), deployable on Vercel.
 - **Incremental sync.** Only new entries are uploaded — re-syncing an untouched session sends nothing at all.
 - **Idempotent.** Entries are keyed by id, so a full re-upload is still safe.
+- **Storage-efficient.** Compaction drops image payloads, thinking signatures and
+  bulk tool output (≈57% smaller on a real 350 MB archive), keeping prompts,
+  replies and tool calls verbatim.
 - **Secret hygiene.** NUL/lone-surrogate sanitisation always on; high-confidence secret redaction on by default.
 
 ---
@@ -36,8 +39,10 @@ tool calls, diffs, images, token cost — from any browser, including your phone
  │ /sync  (extension) │  POST  │ /api/sync                │        │ /login           │
  │  or                │ ─────► │  • Bearer token          │        │ /sessions        │
  │ npm run sync:...   │        │  • sanitize + redact     │  read  │ /sessions/:id    │
- └────────────────────┘        │  • upsert (idempotent)   │ ◄───── │  (auth cookie)   │
-                               │  • incremental: new only │        └──────────────────┘
+ └────────────────────┘        │  • compact (drop images, │        └──────────────────┘
+                               │    trim tool output)     │
+                               │  • upsert (idempotent)   │
+                               │  • incremental: new only │
                                └────────────┬─────────────┘
                                             │ Prisma + pg adapter
                                        ┌────▼─────┐
@@ -46,7 +51,7 @@ tool calls, diffs, images, token cost — from any browser, including your phone
 ```
 
 Sessions are stored as a `Session` row plus one `Entry` row per JSONL line
-(`data` holds the verbatim entry as `jsonb`). The reader computes the active
+(`data` holds the compacted entry as `jsonb`). The reader computes the active
 branch from the `parentId` chain, so `/tree` branches render correctly.
 
 ---
@@ -294,6 +299,56 @@ A monitor every 5–10 minutes is plenty.
 
 ---
 
+## Storage & compaction
+
+Storing every byte a tool ever printed fills a database fast. On a real 350 MB
+archive, the split was: tool results 189 MB, base64 images 106 MB, thinking
+signatures 59 MB, and **user messages only 1.5 MB**. So compaction targets the
+machine noise, not the conversation.
+
+On by default, at ingest:
+
+| Rule | Effect |
+|---|---|
+| Images | dropped (one-line marker left) |
+| `thinkingSignature` | dropped (opaque provider blob, no read value) |
+| Tool output | head + tail lines, explicit omission marker (errors keep more) |
+| Oversized tool-call args | capped at 8 KB |
+
+Prompts, replies, thinking text, tool calls and diffs are kept verbatim. Tune
+with `QUERION_COMPACT=false`, `QUERION_DROP_IMAGES=false`,
+`QUERION_TOOL_OUTPUT_LINES`, `QUERION_TOOL_ERROR_LINES` (see `.env.example`).
+
+Measured result: **350.9 MB → 151.6 MB (57%)** across 69,485 entries.
+
+### Reclaiming an existing archive
+
+```bash
+# what would change? (read-only)
+npm run db:compact:dry
+
+# rewrite rows in place
+npm run db:compact
+
+# ...and return the freed space to the OS (needs temporary room)
+npm run db:compact -- --vacuum
+```
+
+If you are already **at the storage cap**, in-place rewrites can be tight. The
+fastest way out is a reset — `TRUNCATE` frees the table immediately — then
+re-sync from your local `.jsonl` files (they are the source of truth):
+
+```bash
+npm run db:compact:reset
+rm -rf ~/.cache/querion          # force clients to re-upload
+# in pi:  /sync all
+```
+
+On a test archive this took 59.8 MB → 12.2 MB end-to-end, with zero image blocks
+and zero signatures left behind.
+
+---
+
 ## Security
 
 - **Single password.** `QUERION_PASSWORD` is compared in constant time; login is
@@ -309,7 +364,7 @@ A monitor every 5–10 minutes is plenty.
   `QUERION_REDACT_SECRETS=false`.
 - **Never commit** `.env`, `secrets/`, or pi's `auth.json`. `.gitignore` blocks them.
 
-Residual risk: transcripts are stored verbatim apart from the above. If a session
+Residual risk: transcripts are stored after compaction and redaction. If a session
 contains credentials you did not notice, treat the database as sensitive and rotate
 them. Redaction is a safety net, not a guarantee.
 
@@ -353,6 +408,9 @@ src/
 | `npm run db:deploy` | apply committed migrations (Supabase/prod) |
 | `npm run db:status` | migration status |
 | `npm run db:studio` | Prisma Studio |
+| `npm run db:compact` | compact stored transcripts in place |
+| `npm run db:compact:dry` | report compaction savings, write nothing |
+| `npm run db:compact:reset` | truncate entries + reset sync cursors |
 | `npm run sync:sessions` | bulk-sync pi sessions over HTTP |
 
 ---
