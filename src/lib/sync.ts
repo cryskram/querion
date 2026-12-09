@@ -1,4 +1,5 @@
 import { prisma } from "./prisma";
+import { compactionOptionsFromEnv, compactEntry } from "./compact";
 import { redactString, redactValue } from "./redact";
 import type { RawEntry } from "./types";
 
@@ -150,6 +151,8 @@ export interface IngestResult {
   entriesWritten: number;
   entriesReceived: number;
   redactions: number;
+  /** Storage bytes saved by compaction on this request. */
+  compactions: number;
   /** Total entries stored for this session after this chunk. */
   entryCount: number;
   /** entryId at the highest stored seq — the client's resume cursor. */
@@ -201,16 +204,34 @@ export async function getSyncStatus(sessionId: string): Promise<SyncStatus> {
 export async function ingestSession(payload: SyncPayload): Promise<IngestResult> {
   const redactEnabled = process.env.QUERION_REDACT_SECRETS !== "false";
   const hideSource = process.env.QUERION_HIDE_SOURCE_PATH !== "false";
+  const compactOptions = compactionOptionsFromEnv();
+  const compactEnabled = process.env.QUERION_COMPACT !== "false";
 
   const { session, entries, seqOffset = 0, done = false } = payload;
   const now = new Date();
 
   let redactions = 0;
+  let compactions = 0;
   const prepared = entries.map((entry, index) => {
     const seq = typeof entry.seq === "number" ? entry.seq : seqOffset + index;
-    // Always sanitize (Postgres jsonb rejects NUL / lone surrogates).
-    const result = redactValue(entry as unknown as Record<string, unknown>, redactEnabled);
+    // Compact first (drops images/signatures, trims tool output) so redaction
+    // scans far less text, then sanitize (Postgres jsonb rejects NUL/lone
+    // surrogates) and redact secrets.
+    const compacted = compactEnabled
+      ? compactEntry(entry, compactOptions)
+      : { value: entry, stats: null };
+    if (compacted.stats) {
+      compactions +=
+        compacted.stats.imagesDropped +
+        compacted.stats.signaturesDropped +
+        compacted.stats.toolOutputsTrimmed +
+        compacted.stats.stringsCapped;
+    }
+    const result = redactValue(compacted.value, redactEnabled);
     redactions += result.count;
+    // SAFETY: redactValue only rewrites strings inside the JSON it receives; the
+    // shape is preserved, and entries come from the validated sync payload, so
+    // the result is still a RawEntry.
     const data = result.value as RawEntry;
     const messageRole =
       data.type === "message" && isRecord(data.message) && typeof data.message.role === "string"
@@ -223,6 +244,8 @@ export async function ingestSession(payload: SyncPayload): Promise<IngestResult>
       type: entry.type,
       role: messageRole,
       timestamp: parseDate(entry.timestamp, now),
+      // SAFETY: `data` is the redacted/compacted RawEntry above; Prisma's Json
+      // column accepts a plain object, and the cast only drops the precise type.
       data: data as unknown as object,
     };
   });
@@ -350,6 +373,7 @@ export async function ingestSession(payload: SyncPayload): Promise<IngestResult>
     entriesWritten: written,
     entriesReceived: prepared.length,
     redactions,
+    compactions,
     entryCount,
     lastEntryId: last?.entryId ?? null,
     done,

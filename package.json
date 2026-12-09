@@ -17,6 +17,9 @@
     "db:status": "node scripts/prisma.mjs migrate status",
     "db:push": "node scripts/prisma.mjs db push",
     "db:studio": "node scripts/prisma.mjs studio",
+    "db:compact": "node scripts/compact-db.mjs",
+    "db:compact:dry": "node scripts/compact-db.mjs --dry-run",
+    "db:compact:reset": "node scripts/compact-db.mjs --reset",
     "sync:sessions": "node scripts/sync-sessions.mjs"
   },
   "dependencies": {
